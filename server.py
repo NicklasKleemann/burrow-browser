@@ -25,6 +25,9 @@ Logs never go to stdout, which carries the MCP stdio transport.
 import asyncio
 import collections
 import datetime
+import functools
+import itertools
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import secrets
@@ -44,6 +47,8 @@ from camoufox import DefaultAddons
 from camoufox.async_api import AsyncCamoufox
 from camoufox.fingerprints import generate_context_fingerprint
 from mcp.server.fastmcp import FastMCP
+
+import oauth
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 log = logging.getLogger("burrow-browser")
@@ -108,9 +113,12 @@ INSTRUCTIONS = (
     "When the page loaded, blocked_hosts are third-party resources (ads, widgets): only request one if "
     "content you need is missing."
 )
-mcp = FastMCP("burrow-browser", log_level=(_level or "WARNING").upper(), instructions=INSTRUCTIONS)
+mcp = FastMCP("burrow-browser", log_level=(_level or "WARNING").upper(), instructions=INSTRUCTIONS,
+              **oauth.fastmcp_kwargs())
+oauth.install_login_route(mcp)
 _state = {"cm": None, "browser": None}  # one browser process, shared by all sessions
 _launch_lock = asyncio.Lock()
+_RAW_POOL = ThreadPoolExecutor(8, thread_name_prefix="raw-http")
 
 
 def _new_session():
@@ -147,9 +155,32 @@ _LAUNCH = {
 }
 
 
+# Remote (claude.ai) mode: callers are strangers to this machine's files, so every path a tool reads or
+# writes must stay inside the output dir. Local hosts (Claude Code, Science) may use any path.
+_CONFINE = bool(os.environ.get("BURROW_BROWSER_PUBLIC_URL")) or _env_flag("CONFINE_PATHS", False)
+
+
+_OUTPUT_QUOTA = int(os.environ.get("BURROW_BROWSER_OUTPUT_QUOTA_MB", "2048")) * 1024 * 1024
+
+
+def _path(path: str) -> pathlib.Path:
+    """Path resolved against the output dir (symlinks followed); outside it is refused when confined."""
+    full = (_OUTPUT_DIR / path).resolve()
+    if _CONFINE and not full.is_relative_to(_OUTPUT_DIR.resolve()):
+        raise PermissionError(f"Paths must stay inside {_OUTPUT_DIR.resolve()}; use a relative path.")
+    # dot-names (.git/config, .vscode/tasks.json) are read by git/editors OUTSIDE the sandbox: code execution
+    if _CONFINE and any(part.startswith(".") for part in pathlib.PurePath(path).parts):
+        raise PermissionError("File and folder names may not start with a dot.")
+    return full
+
+
 def _out(path: str) -> pathlib.Path:
     """Absolute path for an output file, relative paths under the output dir; creates the folder."""
-    full = (_OUTPUT_DIR / path).resolve()
+    full = _path(path)
+    if _CONFINE:
+        used = sum(f.stat().st_size for f in _OUTPUT_DIR.resolve().rglob("*") if f.is_file())
+        if used > _OUTPUT_QUOTA:
+            raise OSError(f"Output folder is over {_OUTPUT_QUOTA >> 20} MB; delete old files first.")
     full.parent.mkdir(parents=True, exist_ok=True)
     return full
 
@@ -163,6 +194,59 @@ def _use(session: str):
 
 def _s() -> dict:
     return _sessions[_current.get()]
+
+
+# One tool call at a time per session: two calls naming the same session would otherwise drive one
+# page at once. Different sessions still run concurrently. Sessions idle for SESSION_IDLE seconds
+# (default 3600, 0 = never) are closed so a long-running shared server doesn't pile up contexts.
+_session_locks = collections.defaultdict(asyncio.Lock)
+_last_used: dict[str, float] = {}
+_IDLE = float(os.environ.get("BURROW_BROWSER_SESSION_IDLE", "3600"))
+_reaper: asyncio.Task | None = None
+
+
+async def _reap_idle():
+    while True:
+        await asyncio.sleep(min(300, max(5, _IDLE / 4)))
+        now = time.monotonic()
+        for name, sess in list(_sessions.items()):
+            # a recording is left alone: its owner said when it ends
+            if (sess["page"] is None or sess["har"] or _session_locks[name].locked()
+                    or now - _last_used.get(name, now) < _IDLE):
+                continue
+            del _sessions[name]  # check and removal with no await between: no call can slip in
+            _last_used.pop(name, None)
+            _sessions[name]["lost"] = (f"Session {name!r} was closed after {_IDLE / 60:g} idle minutes; "
+                                       "call navigate to start again (cookies were reset).")
+            log.info("closing idle session %s", name)
+            try:
+                await sess["page"].context.close()
+            except Exception as e:
+                log.warning("closing idle session %s failed: %s", name, e)
+
+
+def _tool(*args, **kwargs):
+    register = _mcp_tool(*args, **kwargs)
+
+    def deco(fn):
+        @functools.wraps(fn)
+        async def locked(*a, **kw):
+            global _reaper
+            if _IDLE > 0 and _reaper is None:
+                _reaper = asyncio.create_task(_reap_idle())
+            name = kw.get("session") or "default"
+            try:
+                async with _session_locks[name]:
+                    return await fn(*a, **kw)
+            finally:
+                _last_used[name] = time.monotonic()
+        register(locked)
+        return fn  # module-level name stays the unlocked function
+
+    return deco
+
+
+_mcp_tool, mcp.tool = mcp.tool, _tool
 
 # Use the proxy from the environment, which Firefox otherwise ignores.
 _PROXY = next((os.environ[v] for v in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy") if os.environ.get(v)), None)
@@ -320,6 +404,8 @@ async def _browser(force_relaunch=False):
             # Allowlist proxies read the TLS SNI to check the host; Firefox's ECH (and its
             # GREASE placeholder) makes them reset the tunnel, so turn ECH off behind a proxy.
             prefs = {"security.tls.ech.grease_probability": 0, "network.dns.echconfig.enabled": False} if _PROXY else {}
+            if _CONFINE:  # Camoufox ships this False, which lets any file:// page read every other file
+                prefs["security.fileuri.strict_origin_policy"] = True
             # ponytail: some launches of Camoufox 156.0.1-beta.36 die on their first page ("Exiting due to
             # channel error"; 2-35% in tests, sometimes several in a row, not tied to the random fingerprint).
             # Open a throwaway page to prove the launch, relaunch with backoff if it dies. Drop this once a
@@ -364,7 +450,8 @@ async def _page(fresh=False):
             log.warning("page of session %s lost", _current.get())
             sess.update(page=None, lost=True, har=None)
     if sess["lost"] and not fresh:
-        raise RuntimeError("The browser crashed and the page is gone. Call navigate to continue; cookies were reset.")
+        raise RuntimeError(sess["lost"] if isinstance(sess["lost"], str) else
+                           "The browser crashed and the page is gone. Call navigate to continue; cookies were reset.")
     # ponytail: blind retry with backoff. Right after a browser crash a relaunched Camoufox can die on its
     # first page (cause not pinned down; fine with ~2 s between); find the cause if 3 tries ever aren't enough.
     for attempt in range(3):
@@ -445,6 +532,8 @@ async def navigate(url: str, session: str = "") -> dict:
     links and screenshot. Returns HTTP status, final URL after redirects, and page title.
     """
     _use(session)
+    if _CONFINE and urlsplit(url).scheme not in ("http", "https"):
+        raise ValueError("Only http:// and https:// URLs can be opened.")
     page = await _page(fresh=True)
     _s()["lost"] = False
     for k in _PER_PAGE_LOGS:
@@ -680,7 +769,7 @@ async def upload_file(selector: str, paths: list[str], session: str = "") -> dic
     Relative paths resolve against the server's output folder. Pass [] to clear the selection.
     The input's change event fires; submit the form with click or press afterwards.
     """
-    files = [str((_OUTPUT_DIR / f).resolve()) for f in paths]
+    files = [str(_path(f)) for f in paths]
     missing = [f for f in files if not os.path.isfile(f)]
     if missing:
         raise FileNotFoundError(f"Not files: {missing}")
@@ -706,6 +795,7 @@ async def download(url: str, dest: str, session: str = "") -> dict:
     Use for document links found with links. Returns HTTP status, final URL, content type, size and the absolute path written.
     """
     _use(session)
+    _path(dest)  # refuse a bad destination before fetching anything
     page = await _page(fresh=True)
     t0 = time.monotonic()
     try:
@@ -719,6 +809,8 @@ async def download(url: str, dest: str, session: str = "") -> dict:
         log.warning("download %s blocked by proxy allowlist", url)
         return _blocked_result(url)
     body = await resp.body()
+    if _CONFINE and len(body) > _OUTPUT_QUOTA // 4:
+        raise OSError(f"Download is {len(body) >> 20} MB; the limit is {_OUTPUT_QUOTA >> 22} MB.")
     dest = _out(dest)
     dest.write_bytes(body)
     _log_response(resp.status, resp.url, resp.headers, "download")
@@ -905,8 +997,13 @@ async def http_request(url: str, connect_ip: str = "", host_header: str = "", sn
     blocked_hosts) and there's no peer_ip. https works; plain http:// may be refused by the proxy.
     """
     _use(session)
-    result = await asyncio.to_thread(_raw_request, method, url, connect_ip, host_header, sni, max_bytes,
-                                     headers, body, follow_redirects)
+    if any(c in v for v in (connect_ip, host_header, sni) for c in "\r\n"):
+        raise ValueError("connect_ip, host_header and sni can't contain line breaks.")
+    max_bytes = max(0, min(max_bytes, 10_000_000))
+    # Own small pool + overall deadline: a server trickling bytes can't tie up the threads other tools use.
+    result = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+        _RAW_POOL, _raw_request, method, url, connect_ip, host_header, sni, max_bytes, headers, body,
+        follow_redirects), timeout=120)
     log.info("http_request %s connect=%s host=%s -> %s", url, connect_ip or "(dns)", host_header or "(url)",
              result.get("status") or result.get("error"))
     if record and "status" in result:
@@ -1171,7 +1268,7 @@ _STORAGE_JS = r"""async kind => {
   return out;
 }"""
 _SENSITIVE = re.compile(r"token|auth|jwt|bearer|session|secret|passw|api.?key|credential", re.I)
-_JWT = re.compile(r"eyJ[\w-]{5,}\.eyJ[\w-]{5,}\.")
+_JWT = re.compile(r"(?<![\w-])eyJ[\w-]{5,}\.eyJ[\w-]{5,}\.")
 
 
 @mcp.tool()
@@ -1396,7 +1493,8 @@ async def _relaunch_keeping_sessions() -> list:
     and current URL; extra tabs and in-page state are lost. Refused while any session records."""
     recording = sorted(n for n, s in _sessions.items() if s["har"])
     if recording:
-        raise RuntimeError(f"Stop recording first; sessions recording: {', '.join(recording)}.")
+        raise RuntimeError(f"Stop recording first; {len(recording)} session(s) are recording."
+                           if _CONFINE else f"Stop recording first; sessions recording: {', '.join(recording)}.")
     saved = {}
     for name, sess in list(_sessions.items()):
         page = sess["page"]
@@ -1455,7 +1553,7 @@ async def browser_settings(humanize: bool | None = None, adblock: bool | None = 
         _LAUNCH.update(before)  # e.g. a session is recording, or the geoip lookup failed
         raise
     log.info("browser settings changed: %s", changes)
-    return {"result": dict(_LAUNCH), "restarted_sessions": restarted}
+    return {"result": dict(_LAUNCH), "restarted_sessions": len(restarted) if _CONFINE else restarted}
 
 
 def _identity_params(given: dict) -> dict:
@@ -1573,7 +1671,7 @@ _SECRET_PATTERNS = [(k, sev, re.compile(rx)) for k, sev, rx in [
     ("ai_api_key", "high", r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_\-]{32,}"),
     ("url_credentials", "high", r"\b[a-z][a-z0-9+.-]{1,20}://(?P<name>[^\s:/@\"'<>{}$`]{1,64}):(?P<v>[^\s:/@\"'<>{}$`]{3,128})@[\w.-]+"),
     ("auth_header_literal", "high", r"[\"'`](?P<name>Bearer|Basic|Token)\s+(?P<v>[A-Za-z0-9_\-+/=.~]{12,})[\"'`]"),
-    ("azure_sas_token", "medium", r"""(?i)(?:(?P<name>[\w$-]+)["']?\s*[:=]\s*["']\??)?(?P<v>sv=\d{4}-\d\d-\d\d&[^"'\s]*?sig=[A-Za-z0-9%+/=]{20,})"""),
+    ("azure_sas_token", "medium", r"""(?i)(?:(?P<name>[\w$-]{1,64})["']?\s*[:=]\s*["']\??)?(?P<v>sv=\d{4}-\d\d-\d\d&[^"'\s]{0,2000}?sig=[A-Za-z0-9%+/=]{20,})"""),
     ("jwt", "medium", r"\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"),
     # Application Insights: a GUID, bare or inside a ConnectionString=InstrumentationKey=<guid>;Ingestion...
     ("app_insights_key", "medium", r"(?i)InstrumentationKey=(?P<v>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"),
@@ -1590,10 +1688,10 @@ _SECRET_PATTERNS = [(k, sev, re.compile(rx)) for k, sev, rx in [
     # A credential-named variable assigned a literal. Catches build-time env blocks (NUXT_ENV_*,
     # NEXT_PUBLIC_*, VITE_*, REACT_APP_*) and config objects; _plausible drops identifiers.
     ("credential_assignment", "low",
-     r"""(?i)(?P<name>[\w$-]*(?:[_-]?key|apikey|secret|token|passw(?:or)?d|credentials?|bearer|client[_-]?id|app(?:lication)?[_-]?id|dsn|signature|\bsig|sas)[\w$]{0,24})["']?\s*[:=]\s*["'](?P<v>[A-Za-z0-9][A-Za-z0-9_\-+/=.%~]{5,})["']"""),
+     r"""(?i)(?P<name>[\w$-]{0,40}(?:[_-]?key|apikey|secret|token|passw(?:or)?d|credentials?|bearer|client[_-]?id|app(?:lication)?[_-]?id|dsn|signature|\bsig|sas)[\w$]{0,24})["']?\s*[:=]\s*["'](?P<v>[A-Za-z0-9][A-Za-z0-9_\-+/=.%~]{5,})["']"""),
     ("credential_in_url", "low",
      r"""[?&](?P<name>api_?key|apikey|key|token|access_token|auth|client_id)=(?P<v>[A-Za-z0-9_\-%.~]{16,})"""),
-    ("internal_host", "info", r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|[a-z0-9.-]+\.(?:internal|corp|intranet|lan))\b"),
+    ("internal_host", "info", r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|(?:[a-z0-9-]{1,63}\.){1,8}(?:internal|corp|intranet|lan))\b"),
 ]]
 _REDACT_EXEMPT = {"internal_host"}
 _PLACEHOLDERS = {"password", "passwd", "secret", "changeme", "example", "username", "user", "pass", "xxxxxxxx"}
@@ -1614,7 +1712,7 @@ def _plausible(kind: str, v: str, name: str = "") -> bool:
 
 _SOURCEMAP_RE = re.compile(r"[#@]\s*sourceMappingURL=(\S+)\s*(?:\*/)?\s*$")
 _LITERAL = re.compile(r"""(?<![\w$])["'`]([A-Za-z0-9_\-+/=.~]{16,200})["'`]""")
-_PROP = re.compile(r"""["']?([\w$@-]+)["']?\s*[:=]\s*$""")
+_PROP = re.compile(r"""["']?(?<![\w$@-])([\w$@-]+)["']?\s*[:=]\s*$""")
 _ID_PROP = re.compile(r"(?i)(?:^|[_@-])?(?:id|ids|uuid|guid|hash|filename|code|version|rowkey|partitionkey|etag|nonce|integrity|sha\d*|md5)$")
 
 
@@ -1922,7 +2020,7 @@ async def scan_secrets(check_source_maps: bool = True, candidates: bool = True, 
 # API endpoints named in JS bundles: a URL-ish value assigned to a *Url/*Endpoint/*Api name, an
 # http/fetch/axios call target, and the keys a page serialises into browser storage.
 _ENDPOINT_ASSIGN_RE = re.compile(
-    r"""(?P<name>[\w$]*(?:Url|Endpoint|Api|Origin|Uri|Path|Route|Host))\s*[:=]\s*[`"'](?P<url>(?:https?://|\$\{[^}]+\}|/)[^`"'\s]{2,200})[`"']""")
+    r"""(?P<name>[\w$]{0,40}(?:Url|Endpoint|Api|Origin|Uri|Path|Route|Host))\s*[:=]\s*[`"'](?P<url>(?:https?://|\$\{[^}]+\}|/)[^`"'\s]{2,200})[`"']""")
 _HTTP_CALL_RE = re.compile(
     r"""(?<![\w$])(?:this\.)?(?:http|axios|fetch|\$http|httpClient)\s*(?:\.\s*(?P<method>get|post|put|delete|patch))?\s*\(\s*[`"'](?P<target>(?:https?://|\$\{[^}]+\}|/)[^`"'\s)]{2,200})[`"']""")
 _STORAGE_SINK_RE = re.compile(
@@ -1939,7 +2037,7 @@ _STR_ASSIGN_RE = re.compile(r"""(?:^|[;,{(\s])(?P<v>[\w$]{1,40})\s*=\s*[`"'](?P<
 # "...TLV-drug-api/drugs/" + "getDrugDecisions"  or  base + "getDrugPrices".
 _CONCAT_RE = re.compile(r"""(?:[`"'](?P<base>(?:https?://|/)[^`"'\s]{1,200})[`"']|(?P<var>[\w$]{1,40}))\s*\+\s*[`"'](?P<seg>[\w./${}%-]{1,80})[`"']""")
 # A <script type="application/json"> config block (Sitevision app_props etc.) carrying endpoint keys.
-_JSON_SCRIPT_RE = re.compile(r"""<script[^>]*type=["']application/json["'][^>]*>(?P<body>.*?)</script>""", re.I | re.S)
+_JSON_SCRIPT_RE = re.compile(r"""<script[^>]{0,500}type=["']application/json["'][^>]{0,500}>(?P<body>.{0,200000}?)</script>""", re.I | re.S)
 _CONFIG_KEY_RE = re.compile(r"(?i)(?:uri|url|route|endpoint)$")
 
 
@@ -2175,7 +2273,7 @@ async def exposure_check(base_url: str = "", paths: list[str] | None = None, ses
         except Exception as e:
             return None, str(e).encode()
 
-    extra = list(paths or [])
+    extra = list(dict.fromkeys(paths or []))[:200]
     targets = [p for p, *_ in _EXPOSURES] + ["/robots.txt", "/.well-known/security.txt",
                                              f"/burrow-{secrets.token_hex(6)}"] + extra
     results = dict(zip(targets, await asyncio.gather(*(get(p) for p in targets))))
@@ -2551,7 +2649,10 @@ async def content_discovery(base_url: str = "", wordlist: list[str] | None = Non
     origin = f"{u.scheme}://{u.netloc}"
     words = list(dict.fromkeys(wordlist or _COMMON_PATHS))
     exts = extensions or [""]
-    paths = list(dict.fromkeys(w.lstrip("/") + e for w in words for e in exts))[:max_paths]
+    max_paths = max(1, min(max_paths, 5000))
+    seen: set[str] = set()  # dedupe lazily: words x exts can be huge, only max_paths are ever built
+    paths = list(itertools.islice((p for p in (w.lstrip("/") + e for w in words for e in exts)
+                                   if not (p in seen or seen.add(p))), max_paths))
     baseline_path = f"burrow-{secrets.token_hex(8)}"
 
     async def get(path):
@@ -2703,4 +2804,4 @@ async def graphql_introspection(url: str = "", session: str = "") -> dict:
 
 
 if __name__ == "__main__":
-    mcp.run()
+    mcp.run("streamable-http" if os.environ.get("BURROW_BROWSER_PUBLIC_URL") else "stdio")
